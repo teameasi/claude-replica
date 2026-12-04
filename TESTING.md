@@ -6,22 +6,13 @@ Thanks for trying it. This takes about 15 minutes. You'll set it up, back up one
 
 ## Easiest: let Claude do it
 
-Open a Claude Code session in your test project folder and paste this prompt. Claude does the setup and tells you when it's your turn. You only sign in to GitHub, create your recovery key, and approve the enrollment preview.
+Open a Claude Code session in your test project folder and say:
 
-```text
-Please set up Claude Replica for me from the public repo https://github.com/teameasi/claude-replica. Read its README.md and TESTING.md first and follow them. Then:
+> Set me up with Claude Replica: https://github.com/teameasi/claude-replica
 
-1. Check whether Git and the GitHub CLI are installed; install them with winget if not.
-2. Check `gh auth status`. If I'm not signed in, stop and tell me to run `gh auth login` in my own PowerShell window. I'll tell you when it's done.
-3. Clone the repo to `$HOME\claude-replica` and run `tools\Setup-ClaudeReplica.ps1`. Show me what it created, including the private vault repo.
-4. Stop, and tell me to run `Initialize-ClaudeReplicaKey.ps1` myself in my own PowerShell window. Never run it yourself, never ask for my key, and don't read my terminal while it's open. I'll say "key is done".
-5. Then follow the claude-replica skill's instructions (`$HOME\.claude\skills\claude-replica\SKILL.md`) to enroll this project folder. Show me the preview and wait for my yes before enrolling.
-6. Run the first backup, then test-restore it into `$HOME\replica-test` and tell me whether the files came back.
-```
+Claude reads the repo, does the setup, and tells you when it's your turn. You only sign in to GitHub, create your recovery key, and approve the enrollment preview. To keep your vault in a GitHub organization instead of your own account, add "put my vault in the `<org>` organization" (you need permission to create repos there).
 
-To keep your vault in a GitHub organization instead of your own account, add "use `-Owner <org>` when running setup" to step 3. You need permission to create repos in that org.
-
-The prompt names the skill file because Claude only picks up a newly installed skill when a new session starts. In later sessions, just say "add this project to my Claude Replica backup".
+Later, in any new session, just say "add this project to my Claude Replica backup".
 
 If you'd rather do it by hand, follow steps 1 to 4 below. Steps 5 and 6 apply either way.
 
