@@ -1,4 +1,4 @@
-﻿# Claude Replica
+# Claude Replica
 
 Encrypted, nightly backup of your [Claude Code](https://claude.com/claude-code) working environment to a **private** GitHub repo you own, and a restore that puts it all back on a new PC.
 
@@ -65,3 +65,7 @@ Not backed up: sign-ins and tokens (`~\.claude.json`), caches, Claude worktree f
 ## Contributing
 
 Open a pull request. Test changes with a throwaway vault first: set `$env:CLAUDE_REPLICA_VAULT` and `$env:LOCALAPPDATA` to scratch folders in a fresh PowerShell window so nothing touches your real backup.
+
+## License
+
+[MIT](LICENSE). Use it, change it, share it. No warranty: test your restore before you rely on it.
