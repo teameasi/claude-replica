@@ -22,7 +22,22 @@ Windows only (Windows PowerShell 5.1, which ships with Windows 10/11).
 
 ## Install
 
-Easiest: paste the prompt in [TESTING.md](TESTING.md#easiest-let-claude-do-it) into a Claude Code session and let Claude do the setup. Or by hand:
+Easiest: open a Claude Code session in a project folder and say:
+
+> Set me up with Claude Replica: https://github.com/teameasi/claude-replica
+
+### For Claude: setting this up for the user
+
+The user asked you to set this up. Do these steps in order, and stop where it says so.
+
+1. Make sure Git and the GitHub CLI are installed (`winget install --id Git.Git --exact`, `winget install --id GitHub.cli --exact`).
+2. Run `gh auth status`. If the user isn't signed in, **stop**: ask them to run `gh auth login` in their own PowerShell window and tell you when it's done. Sign-in happens in their browser; don't try to do it for them.
+3. Clone this repo to `$HOME\claude-replica` and run `tools\Setup-ClaudeReplica.ps1`. If the user wants the vault in a GitHub organization, add `-Owner <org>`. Tell them what it created, including the private vault repo.
+4. If setup says a recovery key is needed, **stop**. Ask the user to run `& "$HOME\claude-replica\tools\Initialize-ClaudeReplicaKey.ps1"` themselves in their own PowerShell window and tell you when they're done. **Never run that script yourself, never ask for or handle the key, and don't read their terminal while it's open.** If setup says the vault already has a key (a new or replacement PC), follow [RESTORE.md](RESTORE.md) instead.
+5. To enroll the current project, follow `skill\claude-replica\SKILL.md` (setup installed it, but this session won't load it until a new session starts). Show the preview and **wait for the user's yes** before running with `-Apply`.
+6. Run the first backup with `tools\Sync-ClaudeReplica.ps1`, then test-restore with `tools\Restore-ClaudeReplica.ps1 -TargetRoot "$HOME\replica-test"` and tell the user whether their files came back.
+
+### By hand
 
 ```powershell
 winget install --id Git.Git --exact
