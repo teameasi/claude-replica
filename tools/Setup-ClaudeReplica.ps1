@@ -77,8 +77,10 @@ Import-Module (Join-Path $PSScriptRoot 'ClaudeReplica.psm1') -Force
 $cfg = Read-JsonFile (Get-ReplicaPaths).Config
 Step 'Next'
 if ($cfg -and $cfg.keyCheck) {
-    if ($newVault) { Write-Host 'Recovery key already set up.' }
-    else {
+    if (Test-Path (Get-ReplicaPaths).Key) {
+        Write-Host 'All set on this PC: the recovery key is stored here and backups run nightly.' -ForegroundColor Green
+        Write-Host "Check any time with: & `"$PSScriptRoot\Get-ClaudeReplicaStatus.ps1`""
+    } else {
         Write-Host 'This vault already has a recovery key. On a new or replacement PC, restore with it:' -ForegroundColor Yellow
         Write-Host "   & `"$PSScriptRoot\Restore-ClaudeReplica.ps1`"    (see RESTORE.md; do NOT run Initialize here)"
     }
