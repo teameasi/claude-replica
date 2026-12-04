@@ -22,6 +22,8 @@ Windows only (Windows PowerShell 5.1, which ships with Windows 10/11).
 
 ## Install
 
+Easiest: paste the prompt in [TESTING.md](TESTING.md#easiest-let-claude-do-it) into a Claude Code session and let Claude do the setup. Or by hand:
+
 ```powershell
 winget install --id Git.Git --exact
 winget install --id GitHub.cli --exact
