@@ -19,7 +19,8 @@ $script:SettingsFile = Join-Path $script:StateDir 'settings.json'
 $script:RepoRoot = $env:CLAUDE_REPLICA_VAULT
 if (-not $script:RepoRoot -and (Test-Path $script:SettingsFile)) { $script:RepoRoot = (Get-Content $script:SettingsFile -Raw | ConvertFrom-Json).vaultPath }
 if (-not $script:RepoRoot) { $script:RepoRoot = Join-Path $HOME 'claude-replica-vault' }
-$script:ClaudeHome = Join-Path $HOME '.claude'
+# Claude Code's own setting for a non-default config folder is honored too (it also lets tests use a scratch folder).
+$script:ClaudeHome = $(if ($env:CLAUDE_CONFIG_DIR) { $env:CLAUDE_CONFIG_DIR.TrimEnd('\') } else { Join-Path $HOME '.claude' })
 $script:P = @{
     Manifest = Join-Path $script:StateDir 'manifest.json'
     Index    = Join-Path $script:StateDir 'index.json'
@@ -31,13 +32,16 @@ $script:P = @{
     Blobs    = Join-Path $script:RepoRoot 'vault\blobs'
     Catalog  = Join-Path $script:RepoRoot 'vault\catalog.crb'
     LastSync = Join-Path $script:RepoRoot 'state\last-sync.json'
+    Bundles  = Join-Path $script:StateDir 'bundles'
 }
 # Folders that can be regenerated (build output, package caches) are never backed up.
 $script:DefaultExcludeDirs = @('.git', 'bin', 'obj', 'node_modules', '.vs', 'packages', '__pycache__', '.venv', 'venv',
                                '.pytest_cache', '.mypy_cache', 'TestResults')
 # Top-level items of ~\.claude that are worth restoring. Caches, telemetry, sessions and server-managed policy files are not.
 $script:GlobalItems = @('CLAUDE.md', 'settings.json', 'skills', 'agents', 'commands', 'hooks', 'output-styles', 'plans', 'scheduled-tasks')
-$script:MaxFileBytes = 95MB   # GitHub rejects files over 100 MB
+# GitHub rejects files over 100 MB, so bigger files are stored as several encrypted parts of up to 90 MB each.
+$script:PartBytes = $(if ($env:CLAUDE_REPLICA_PART_BYTES) { [int64]$env:CLAUDE_REPLICA_PART_BYTES } else { 90MB })
+$script:MaxFileBytes = 1GB    # files bigger than this are skipped (and reported)
 $script:SecretLike = '(?i)(^\.env|\.pfx$|\.p12$|\.pem$|\.key$|secret|credential|id_rsa|id_ed25519)'
 
 # ---------- small helpers ----------
@@ -226,10 +230,50 @@ function Save-State($h) { Write-JsonFile $script:P.State $h }
 function Read-Index {
     $h = @{}
     $j = Read-JsonFile $script:P.Index
-    if ($j) { foreach ($pr in $j.PSObject.Properties) { $h[$pr.Name] = @{ id = $pr.Value.id; sha = $pr.Value.sha; size = [int64]$pr.Value.size; mtime = [int64]$pr.Value.mtime } } }
+    if ($j) { foreach ($pr in $j.PSObject.Properties) { $h[$pr.Name] = @{ id = $pr.Value.id; sha = $pr.Value.sha; size = [int64]$pr.Value.size; mtime = [int64]$pr.Value.mtime; parts = $(if ($pr.Value.parts) { [int]$pr.Value.parts } else { 1 }) } } }
     $h
 }
 function Save-Index($h) { Write-JsonFile $script:P.Index $h }
+
+# settings.json: where the tool and vault live, plus auto-enroll choices.
+#   autoEnroll      true = the nightly backup adds new Claude project folders on its own (the user agreed once, at setup)
+#   autoEnrollSkip  folders (portable paths) the user doesn't want backed up; auto-enroll never adds them
+function Read-Settings {
+    $h = @{ vaultPath = $null; toolPath = $null; vaultRepo = $null; autoEnroll = $false; autoEnrollSkip = @() }
+    $s = Read-JsonFile $script:SettingsFile
+    if ($s) { foreach ($pr in $s.PSObject.Properties) { $h[$pr.Name] = $pr.Value } }
+    $h.autoEnrollSkip = @($h.autoEnrollSkip | Where-Object { $_ })
+    $h
+}
+function Save-Settings($h) { Write-JsonFile $script:SettingsFile ([pscustomobject]$h) }
+
+# ---------- encrypted blobs (one file may be split into several parts) ----------
+
+function Get-BlobPath([string]$Id, [int]$Part) { Join-Path $script:P.Blobs $(if ($Part -eq 0) { "$Id.crb" } else { "$Id.p$Part.crb" }) }
+
+function Write-EncryptedBlob([byte[]]$Bytes, [string]$Id, [byte[]]$Master) {
+    $parts = [int][math]::Max(1, [math]::Ceiling($Bytes.Length / [double]$script:PartBytes))
+    for ($i = 0; $i -lt $parts; $i++) {
+        $start = [int64]$i * $script:PartBytes
+        $len = [int][math]::Min($script:PartBytes, $Bytes.Length - $start)
+        $seg = $Bytes
+        if ($parts -gt 1) { $seg = New-Object byte[] $len; [Array]::Copy($Bytes, $start, $seg, 0, $len) }
+        [IO.File]::WriteAllBytes((Get-BlobPath $Id $i), (Protect-Bytes $seg $Master))
+    }
+    $i = $parts; while (Test-Path (Get-BlobPath $Id $i)) { Remove-Item (Get-BlobPath $Id $i) -Force; $i++ }   # leftovers from a bigger old version
+    $parts
+}
+
+function Remove-EncryptedBlob([string]$Id) {
+    $i = 0; while (Test-Path (Get-BlobPath $Id $i)) { Remove-Item (Get-BlobPath $Id $i) -Force; $i++ }
+}
+
+function Read-EncryptedBlob([string]$Id, [int]$Parts, [byte[]]$Master) {
+    if ($Parts -le 1) { return , (Unprotect-Bytes ([IO.File]::ReadAllBytes((Get-BlobPath $Id 0))) $Master) }
+    $ms = New-Object IO.MemoryStream
+    for ($i = 0; $i -lt $Parts; $i++) { $b = Unprotect-Bytes ([IO.File]::ReadAllBytes((Get-BlobPath $Id $i))) $Master; $ms.Write($b, 0, $b.Length) }
+    , $ms.ToArray()
+}
 
 # ---------- scanning ----------
 
@@ -267,12 +311,17 @@ function Find-Repos([string]$Root, [string[]]$ExcludeNames) {
 }
 
 function Get-RepoInfo([string]$RepoDir) {
-    $remote = @(Invoke-Git $RepoDir @('remote', 'get-url', 'origin') -AllowFail) | Select-Object -First 1
-    $branch = @(Invoke-Git $RepoDir @('rev-parse', '--abbrev-ref', 'HEAD') -AllowFail) | Select-Object -First 1
-    $head   = @(Invoke-Git $RepoDir @('rev-parse', 'HEAD') -AllowFail) | Select-Object -First 1
+    # [string] so "no output" is an empty string, not an empty object (which would look like a remote in the catalog)
+    $remote = [string](@(Invoke-Git $RepoDir @('remote', 'get-url', 'origin') -AllowFail) | Select-Object -First 1)
+    $branch = [string](@(Invoke-Git $RepoDir @('rev-parse', '--abbrev-ref', 'HEAD') -AllowFail) | Select-Object -First 1)
+    $head   = [string](@(Invoke-Git $RepoDir @('rev-parse', 'HEAD') -AllowFail) | Select-Object -First 1)
     $ahead  = @(Invoke-Git $RepoDir @('rev-list', '--count', '@{u}..HEAD') -AllowFail) | Select-Object -First 1
-    $tracked  = Invoke-Git $RepoDir @('ls-files') -AllowFail
-    $modified = Invoke-Git $RepoDir @('ls-files', '-m') -AllowFail
+    # Commits on any local branch that no remote has: these are saved in the backup as a git bundle.
+    $localOnlyArgs = $(if ($remote) { @('rev-list', '--count', '--branches', '--not', '--remotes') } else { @('rev-list', '--count', '--branches') })
+    $localOnly = @(Invoke-Git $RepoDir $localOnlyArgs -AllowFail) | Select-Object -First 1
+    # Files a clone gives back exactly: in the last commit and unchanged since (staged or not). Everything else is copied.
+    $tracked  = Invoke-Git $RepoDir @('ls-tree', '-r', '--name-only', 'HEAD') -AllowFail
+    $modified = Invoke-Git $RepoDir @('diff', '--name-only', 'HEAD') -AllowFail
     $restorable = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     $mod = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($m in $modified) { [void]$mod.Add($m) }
@@ -280,8 +329,67 @@ function Get-RepoInfo([string]$RepoDir) {
     [pscustomobject]@{
         Dir = $RepoDir; Remote = $remote; Branch = $branch; Head = $head
         Unpushed = $(if ($null -ne $ahead -and "$ahead" -ne '') { [int]$ahead } else { -1 })   # -1 = no upstream branch
+        LocalOnly = $(if ("$localOnly" -match '^\d+$') { [int]$localOnly } else { 0 })
         Restorable = $restorable
     }
+}
+
+# Saves the commits no remote has into a git bundle under the local state folder, so the backup can carry them.
+# The bundle is rebuilt only when a branch, tag or remote ref moved, so unchanged repos don't re-upload every night.
+# Returns the bundle path, $null when there is nothing to save, or throws if git can't make it.
+function Update-RepoBundle($RepoInfo) {
+    $base = Join-Path $script:P.Bundles (Get-StringHash $RepoInfo.Dir)
+    $file = "$base.bundle"; $sigFile = "$base.sig"
+    if ($RepoInfo.LocalOnly -le 0) { Remove-Item $file, $sigFile -Force -ErrorAction SilentlyContinue; return $null }
+    $sig = Get-StringHash ((Invoke-Git $RepoInfo.Dir @('for-each-ref', '--format=%(refname) %(objectname)', 'refs/heads', 'refs/tags', 'refs/remotes')) -join "`n")
+    if ((Test-Path $file) -and (Test-Path $sigFile) -and ((Get-Content $sigFile -Raw).Trim() -eq $sig)) { return $file }
+    New-Item -ItemType Directory -Force $script:P.Bundles | Out-Null
+    $tmp = "$base.tmp"
+    Remove-Item $tmp -Force -ErrorAction SilentlyContinue
+    $bundleArgs = $(if ($RepoInfo.Remote) { @('bundle', 'create', $tmp, '--branches', '--not', '--remotes') } else { @('bundle', 'create', $tmp, '--branches', '--tags', 'HEAD') })
+    Invoke-Git $RepoInfo.Dir $bundleArgs | Out-Null
+    Move-Item $tmp $file -Force
+    Set-Content $sigFile $sig -Encoding ASCII
+    $file
+}
+
+# Working folders recorded in a Claude history folder's conversation files (first lines of the newest few).
+function Get-HistoryDirCwd([string]$HistoryDir, [int]$MaxFiles = 3) {
+    $found = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    $logs = @(Get-ChildItem -LiteralPath $HistoryDir -Filter '*.jsonl' -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First $MaxFiles)
+    foreach ($log in $logs) {
+        try {
+            $fs = [IO.File]::Open($log.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]'ReadWrite, Delete')
+            $sr = New-Object IO.StreamReader($fs)
+            try {
+                for ($n = 0; $n -lt 60 -and -not $sr.EndOfStream; $n++) {
+                    $m = [regex]::Match($sr.ReadLine(), '"cwd"\s*:\s*"((?:[^"\\]|\\.)*)"')
+                    if ($m.Success) { [void]$found.Add((('"' + $m.Groups[1].Value + '"') | ConvertFrom-Json).TrimEnd('\')) }
+                }
+            } finally { $sr.Dispose() }
+        } catch { }
+    }
+    @($found)
+}
+
+function Test-PathWithin([string]$Path, [string]$Root) {
+    $Path -eq $Root -or $Path.StartsWith($Root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase)
+}
+
+# Claude history folders that belong to a project: the project folder's own, its Claude worktrees', and those of
+# sessions started in a subfolder (e.g. a repo inside the project). Names alone can't tell "dynamics crm\PortalXrm"
+# from a sibling folder "dynamics crm PortalXrm" (both become ...-dynamics-crm-PortalXrm), so a subfolder's
+# history only counts when its conversations record a working folder inside the project.
+function Get-ProjectHistoryDirs([string]$Root) {
+    $key = Get-ClaudeProjectKey $Root
+    $projBase = Join-Path $script:ClaudeHome 'projects'
+    if (-not (Test-Path $projBase)) { return @() }
+    @(Get-ChildItem $projBase -Directory | Where-Object {
+        if ($_.Name -eq $key -or $_.Name -like "$key--claude-worktrees-*") { return $true }
+        if (-not $_.Name.StartsWith("$key-", [StringComparison]::OrdinalIgnoreCase)) { return $false }
+        foreach ($cwd in (Get-HistoryDirCwd $_.FullName)) { if (Test-PathWithin $cwd $Root) { return $true } }
+        $false
+    })
 }
 
 # Everything one project contributes to the backup: files, Claude history/memory folders, and nested git repos.
@@ -297,13 +405,25 @@ function Get-ProjectScan($Project) {
     $skipSet = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($rd in (Find-Repos $root $exclude)) {
         $ri = Get-RepoInfo $rd
-        foreach ($x in $ri.Restorable) { [void]$skipSet.Add($x) }
         $rel = $rd.Substring($root.Length).TrimStart('\') -replace '\\', '/'
-        $repos += [pscustomobject]@{ project = $Project.id; rel = $rel; remote = $ri.Remote; branch = $ri.Branch; head = $ri.Head; unpushed = $ri.Unpushed }
         $label = $(if ($rel) { $rel } else { '(project root)' })
-        if (-not $ri.Remote) { $warnings.Add("Repo '$label' in $($Project.name) has NO GitHub remote - only its uncommitted/untracked files are backed up, not its history.") }
-        elseif ($ri.Unpushed -gt 0) { $warnings.Add("Repo '$label' in $($Project.name) has $($ri.Unpushed) commit(s) not pushed to GitHub - push them or they are not protected.") }
-        elseif ($ri.Unpushed -lt 0) { $warnings.Add("Repo '$label' in $($Project.name) branch '$($ri.Branch)' has no upstream on GitHub - its commits are not protected.") }
+        # Commits that aren't on GitHub (unpushed, a branch with no upstream, or a repo with no remote at all) go in
+        # a git bundle, so a restore gets them back. If the bundle can't be made, the files are copied instead.
+        $bundleLogical = $null; $bundleOk = $true
+        try {
+            $bf = Update-RepoBundle $ri
+            if ($bf) {
+                $bundleLogical = "p/$($Project.id)/b/$(if ($rel) { $rel } else { '_root' }).bundle"
+                $bi = Get-Item -LiteralPath $bf
+                $entries.Add([pscustomobject]@{ Logical = $bundleLogical; Source = $bi.FullName; Size = $bi.Length; Mtime = $bi.LastWriteTimeUtc.Ticks })
+            }
+        } catch {
+            $bundleOk = $false
+            $warnings.Add("Repo '$label' in $($Project.name): could not save its unpushed commits ($($_.Exception.Message)). Its files are copied instead, without that history.")
+        }
+        # Skip files a restore can get back from git: needs somewhere to clone from (GitHub, or the bundle).
+        if ($bundleOk -and ($ri.Remote -or $bundleLogical)) { foreach ($x in $ri.Restorable) { [void]$skipSet.Add($x) } }
+        $repos += [pscustomobject]@{ project = $Project.id; rel = $rel; remote = $ri.Remote; branch = $ri.Branch; head = $ri.Head; unpushed = $ri.Unpushed; localOnly = $ri.LocalOnly; bundle = $bundleLogical }
     }
 
     foreach ($f in (Get-TreeFiles $root $exclude)) {
@@ -320,11 +440,7 @@ function Get-ProjectScan($Project) {
     if ($worktrees.Count) { $warnings.Add("$($Project.name) has Claude worktrees ($($worktrees -join ', ')). Worktree folders are not copied - push their branches to keep that work.") }
 
     $key = Get-ClaudeProjectKey $root
-    $claudeDirs = @()
-    $projBase = Join-Path $script:ClaudeHome 'projects'
-    if (Test-Path $projBase) {
-        $claudeDirs = @(Get-ChildItem $projBase -Directory | Where-Object { $_.Name -eq $key -or $_.Name -like "$key--claude-worktrees-*" })
-    }
+    $claudeDirs = Get-ProjectHistoryDirs $root
     foreach ($cd in $claudeDirs) {
         $tag = $cd.Name.Substring($key.Length); if (-not $tag) { $tag = '_' }
         foreach ($f in (Get-TreeFiles $cd.FullName @())) {
@@ -333,7 +449,7 @@ function Get-ProjectScan($Project) {
             $entries.Add([pscustomobject]@{ Logical = "p/$($Project.id)/c/$tag/$rel"; Source = $f.FullName; Size = $f.Length; Mtime = $f.LastWriteTimeUtc.Ticks })
         }
     }
-    foreach ($s in $skipped) { $warnings.Add("Skipped (over 95 MB): $s") }
+    foreach ($s in $skipped) { $warnings.Add("Skipped (over 1 GB): $s") }
 
     [pscustomobject]@{ Root = $root; Entries = $entries; Repos = $repos; Warnings = $warnings; SecretLike = $secretLike
                        ClaudeDirs = $claudeDirs; Worktrees = $worktrees; TooLarge = $skipped }
@@ -387,10 +503,11 @@ function Get-EnrollmentReport([string]$Path, [string]$Name, [string[]]$ExcludeDi
     $lines.Add('')
     $lines.Add("GIT REPOS FOUND: $(@($scan.Repos).Count)")
     foreach ($r in $scan.Repos) {
-        $state = $(if (-not $r.remote) { 'NO REMOTE' } elseif ($r.unpushed -gt 0) { "$($r.unpushed) unpushed commit(s)" } elseif ($r.unpushed -lt 0) { 'branch has no upstream' } else { 'pushed' })
+        $state = $(if (-not $r.remote) { 'NO REMOTE' } elseif ($r.localOnly -gt 0) { "$($r.localOnly) commit(s) not on GitHub" } else { 'pushed' })
+        if ($r.bundle) { $state += ' - saved in the backup as a git bundle' }
         $lines.Add("   $(if ($r.rel) { $r.rel } else { '(project root)' })  ->  $(if ($r.remote) { $r.remote } else { '-' })  [$($r.branch)]  $state")
     }
-    if (@($scan.Repos).Count) { $lines.Add('   Repos are restored by cloning; only their uncommitted, untracked and git-ignored files are copied.') }
+    if (@($scan.Repos).Count) { $lines.Add('   Repos are restored by cloning (from GitHub, or from the bundle); uncommitted, untracked and git-ignored files are copied.') }
     $lines.Add('')
     $lines.Add("CLAUDE HISTORY AND MEMORY: $(@($scan.ClaudeDirs).Count) folder(s), $($histFiles.Count) files, $(@($histFiles | Where-Object { $_.Logical -like '*.jsonl' }).Count) conversation file(s), $(@($histFiles | Where-Object { $_.Logical -like '*/memory/*' }).Count) memory file(s)")
     if ($scan.SecretLike.Count) {
@@ -412,10 +529,78 @@ function Add-ReplicaProject($Project) {
 
 function Remove-ReplicaProject([string]$NameOrId) {
     $m = Read-Manifest
-    $keep = @($m.projects | Where-Object { $_.name -ne $NameOrId -and $_.id -ne $NameOrId })
-    if ($keep.Count -eq @($m.projects).Count) { throw "No enrolled project named '$NameOrId'." }
-    $m.projects = $keep
+    $gone = @($m.projects | Where-Object { $_.name -eq $NameOrId -or $_.id -eq $NameOrId })
+    if (-not $gone.Count) { throw "No enrolled project named '$NameOrId'." }
+    $m.projects = @($m.projects | Where-Object { $_.name -ne $NameOrId -and $_.id -ne $NameOrId })
     Save-Manifest $m
+    # Remember the choice, so auto-enroll doesn't add it back.
+    $s = Read-Settings
+    $s.autoEnrollSkip = @(@($s.autoEnrollSkip) + @($gone | ForEach-Object { $_.path }) | Select-Object -Unique)
+    Save-Settings $s
+}
+
+# Every folder Claude Code has been used in (from ~\.claude\projects), reduced to the folders worth enrolling:
+#   - the folder each history belongs to is read from its conversations (the folder Claude was started in)
+#   - folders that no longer exist, the home folder, drive roots and temp folders are left out
+#   - a folder inside another candidate is covered by it (its history is picked up as subfolder history),
+#     unless the outer folder holds several projects: then the outer one is left out and the inner ones are used
+# Returns objects: Path, Status (new | enrolled | skipped), Reason.
+function Find-ClaudeProjectFolders {
+    $projBase = Join-Path $script:ClaudeHome 'projects'
+    $found = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    if (Test-Path $projBase) {
+        foreach ($d in (Get-ChildItem $projBase -Directory)) {
+            if ($d.Name -match '--claude-worktrees-') { continue }
+            $cwds = @(Get-HistoryDirCwd $d.FullName)
+            # The folder(s) Claude was started in have this history folder's name. Two different folders can share a
+            # name ("a\b" and "a b"), so every match counts; if none match, fall back to the first recorded folder.
+            $launch = @($cwds | Where-Object { (Get-ClaudeProjectKey $_) -eq $d.Name })
+            if (-not $launch.Count) { $launch = @($cwds | Select-Object -First 1) }
+            foreach ($l in $launch) { if ($l -and (Test-Path -LiteralPath $l -PathType Container)) { [void]$found.Add(([IO.Path]::GetFullPath($l)).TrimEnd('\')) } }
+        }
+    }
+    $s = Read-Settings
+    $m = Read-Manifest
+    $enrolled = @($m.projects | ForEach-Object { ConvertFrom-PortablePath $_.path })
+    $skipList = @($s.autoEnrollSkip | ForEach-Object { ConvertFrom-PortablePath $_ })
+    $tooBroad = @($HOME.TrimEnd('\'), $env:TEMP, $env:TMP, $env:LOCALAPPDATA, $env:APPDATA, $script:ClaudeHome, $script:StateDir, $script:RepoRoot, $script:ToolRoot) | Where-Object { $_ } | ForEach-Object { $_.TrimEnd('\') }
+
+    $out = @()
+    $cands = @()
+    foreach ($p in $found) {
+        $reason = $null
+        if ($p -match '^[A-Za-z]:$') { $reason = 'a whole drive' }
+        elseif ($tooBroad | Where-Object { $_ -eq $p }) { $reason = 'too broad (home, temp or a Claude/Replica folder)' }
+        elseif ($tooBroad | Where-Object { $_ -ne $HOME.TrimEnd('\') -and (Test-PathWithin $p $_) }) { $reason = 'inside a temp or Claude/Replica folder' }
+        elseif ($skipList | Where-Object { $_ -eq $p }) { $reason = 'you chose not to back it up' }
+        if ($reason) { $out += [pscustomobject]@{ Path = $p; Status = 'skipped'; Reason = $reason }; continue }
+        $in = @($enrolled | Where-Object { Test-PathWithin $p $_ }) | Select-Object -First 1
+        if ($in) { $out += [pscustomobject]@{ Path = $p; Status = 'enrolled'; Reason = $(if ($in -eq $p) { 'already enrolled' } else { "inside enrolled project $in" }) }; continue }
+        $cands += $p
+    }
+    # Outer folders: keep one that holds a single project (e.g. a repo subfolder); drop one that holds several.
+    foreach ($p in ($cands | Sort-Object Length)) {
+        $inner = @($cands | Where-Object { $_ -ne $p -and (Test-PathWithin $_ $p) }) + @($enrolled | Where-Object { Test-PathWithin $_ $p })
+        $outer = @($cands | Where-Object { $_ -ne $p -and (Test-PathWithin $p $_) })
+        $keptOuter = @($outer | Where-Object { $o = $_; (@($cands | Where-Object { $_ -ne $o -and (Test-PathWithin $_ $o) }) + @($enrolled | Where-Object { Test-PathWithin $_ $o })).Count -le 1 })
+        if ($inner.Count -gt 1) { $out += [pscustomobject]@{ Path = $p; Status = 'skipped'; Reason = "holds $($inner.Count) separate projects; those are backed up one by one instead" } }
+        elseif ($keptOuter.Count) { $out += [pscustomobject]@{ Path = $p; Status = 'enrolled'; Reason = "covered by $($keptOuter[0])" } }
+        else { $out += [pscustomobject]@{ Path = $p; Status = 'new'; Reason = $null } }
+    }
+    $out | Sort-Object Status, Path
+}
+
+# Enrolls every new Claude project folder with default exclusions. Used by "enroll all" (after the user's yes)
+# and by the nightly backup when autoEnroll is on. Returns the enrolled projects.
+function Add-AllReplicaProjects {
+    $added = @()
+    foreach ($c in @(Find-ClaudeProjectFolders | Where-Object { $_.Status -eq 'new' })) {
+        $r = Get-EnrollmentReport -Path $c.Path
+        if (-not $r.Ok) { continue }
+        Add-ReplicaProject $r.Project
+        $added += $r.Project
+    }
+    $added
 }
 
 # ---------- sync ----------
@@ -445,6 +630,13 @@ function Invoke-ReplicaSync {
         if ($remoteHead -and $localHead -ne $remoteHead) { Invoke-Git $script:RepoRoot @('merge', '--ff-only', 'origin/main') -AllowFail | Out-Null }
     }
 
+    # Auto-enroll: the user agreed once (enroll all, at setup) that new Claude project folders get backed up too.
+    $autoAdded = @()
+    if ((Read-Settings).autoEnroll) {
+        try { $autoAdded = @(Add-AllReplicaProjects) } catch { Write-Output "WARNING: auto-enroll failed: $($_.Exception.Message)" }
+        if ($autoAdded.Count) { $m = Read-Manifest }
+    }
+
     if (-not @($m.projects).Count) { Write-Output 'No projects enrolled yet - nothing to back up.'; return }
     $master = Get-MasterKey
 
@@ -467,27 +659,27 @@ function Invoke-ReplicaSync {
     $added = 0; $changed = 0; $removed = 0
     foreach ($e in $desired.Values) {
         $id = Get-StringHash $e.Logical
-        $blob = Join-Path $script:P.Blobs "$id.crb"
+        $blob = Get-BlobPath $id 0
         $prev = $index[$e.Logical]
         if ($prev -and $prev.size -eq $e.Size -and $prev.mtime -eq $e.Mtime -and (Test-Path $blob)) { continue }
         try { $bytes = Read-BytesShared $e.Source } catch { $warnings.Add("Could not read $($e.Source): $($_.Exception.Message)"); continue }
         $sha = Get-Sha256Hex $bytes
         if ($prev -and $prev.sha -eq $sha -and (Test-Path $blob)) { $prev.size = $e.Size; $prev.mtime = $e.Mtime; continue }
-        try { [IO.File]::WriteAllBytes($blob, (Protect-Bytes $bytes $master)) } catch { $warnings.Add("Encryption failed for $($e.Source): $($_.Exception.Message)"); continue }
+        try { $parts = Write-EncryptedBlob $bytes $id $master } catch { $warnings.Add("Encryption failed for $($e.Source): $($_.Exception.Message)"); continue }
         if ($prev) { $changed++ } else { $added++ }
-        $index[$e.Logical] = @{ id = $id; sha = $sha; size = $e.Size; mtime = $e.Mtime }
+        $index[$e.Logical] = @{ id = $id; sha = $sha; size = $e.Size; mtime = $e.Mtime; parts = $parts }
     }
     foreach ($k in @($index.Keys)) {
         if ($desired.Contains($k)) { continue }
         if ($missingProjects | Where-Object { $k -like "p/$_/*" }) { continue }
-        $blob = Join-Path $script:P.Blobs "$($index[$k].id).crb"
-        if (Test-Path $blob) { Remove-Item $blob -Force }
+        Remove-EncryptedBlob $index[$k].id
         $index.Remove($k); $removed++
     }
 
     $reposJson = ConvertTo-Json @($allRepos) -Depth 5 -Compress
     $manifestJson = ConvertTo-Json $m -Depth 10 -Compress
     $metaChanged = ($state.reposJson -ne $reposJson) -or ($state.manifestJson -ne $manifestJson) -or -not (Test-Path $script:P.Catalog)
+    foreach ($a in $autoAdded) { Write-Output "AUTO-ENROLLED: $($a.name)  ($($a.path))" }
     if (($added + $changed + $removed) -eq 0 -and -not $metaChanged -and -not $Force) {
         Save-Index $index
         Write-Output "No activity since the last backup - nothing to upload. ($($desired.Count) files checked)"
@@ -496,7 +688,7 @@ function Invoke-ReplicaSync {
     }
 
     # Catalog: everything a restore needs, encrypted.
-    $files = foreach ($k in $index.Keys) { [pscustomobject]@{ logical = $k; id = $index[$k].id; sha = $index[$k].sha; size = $index[$k].size } }
+    $files = foreach ($k in $index.Keys) { [pscustomobject]@{ logical = $k; id = $index[$k].id; sha = $index[$k].sha; size = $index[$k].size; parts = $(if ($index[$k].parts) { $index[$k].parts } else { 1 }) } }
     $catalog = [pscustomobject]@{ version = 1; machine = $machine; createdUtc = (Get-Date).ToUniversalTime().ToString('o'); homeAtBackup = $HOME
                                   manifest = $m; repos = @($allRepos); files = @($files) }
     $catalogJson = $catalog | ConvertTo-Json -Depth 12
@@ -549,24 +741,62 @@ function Invoke-ReplicaRestore {
             $projects[$p.id] = @{ Def = $p; Root = (Resolve-Target $p.path) }
         }
 
+        $fileByLogical = @{}
+        foreach ($f in @($catalog.files)) { $fileByLogical[$f.logical] = $f }
+        function Invoke-GitQuiet([string[]]$GitArgs) {
+            $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+            try { & git @GitArgs 2>&1 | Out-Null; $LASTEXITCODE } finally { $ErrorActionPreference = $eap }
+        }
+
         $cloned = 0; $written = 0; $existing = 0; $failed = 0
+        $clonedDirs = @()   # repos this restore just cloned: their backed-up files (uncommitted edits) replace the clone's copies
+        $tmpDir = Join-Path $script:StateDir 'restore-tmp'
         foreach ($r in (@($catalog.repos) | Where-Object { $projects.ContainsKey($_.project) } | Sort-Object { $_.rel.Length })) {
             $dir = $projects[$r.project].Root
             if ($r.rel) { $dir = Join-Path $dir ($r.rel -replace '/', '\') }
-            if (-not $r.remote) { Write-Output "NOTE: $dir had no GitHub remote - only its uncommitted files can be restored."; continue }
             if ((Test-Path $dir) -and @(Get-ChildItem $dir -Force).Count) { Write-Output "SKIP clone (folder not empty): $dir"; continue }
+            $remoteUrl = $(if ($r.remote -is [string]) { $r.remote } else { '' })   # older backups stored "no remote" as {}
+            # Commits that weren't on GitHub were saved as a git bundle: decrypt it to a temp file first.
+            $bundle = $null
+            if ($r.bundle -and $fileByLogical.ContainsKey($r.bundle)) {
+                $bf = $fileByLogical[$r.bundle]
+                New-Item -ItemType Directory -Force $tmpDir | Out-Null
+                $bundle = Join-Path $tmpDir "$($bf.id).bundle"
+                try { [IO.File]::WriteAllBytes($bundle, (Read-EncryptedBlob $bf.id ([int]$(if ($bf.parts) { $bf.parts } else { 1 })) $master)) }
+                catch { Write-Output "FAILED to read the saved commits for $dir ($($_.Exception.Message))"; $failed++; $bundle = $null }
+            }
+            if (-not $remoteUrl -and -not $bundle) { Write-Output "NOTE: $dir had no GitHub remote and no saved commits - only its files can be restored."; continue }
             New-Item -ItemType Directory -Force (Split-Path $dir -Parent) | Out-Null
-            $eap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
-            & git clone --quiet --branch $r.branch $r.remote $dir 2>&1 | Out-Null; $code = $LASTEXITCODE
-            $ErrorActionPreference = $eap
-            if ($code -ne 0) { Write-Output "FAILED to clone $($r.remote) into $dir"; $failed++ } else { $cloned++ }
+            if ($remoteUrl) {
+                $code = Invoke-GitQuiet @('clone', '--quiet', '--branch', $r.branch, $remoteUrl, $dir)
+                if ($code -ne 0) {   # the branch may exist only locally (never pushed): clone the default branch instead
+                    Remove-Item $dir -Recurse -Force -ErrorAction SilentlyContinue
+                    $code = Invoke-GitQuiet @('clone', '--quiet', $remoteUrl, $dir)
+                }
+                if ($code -ne 0) { Write-Output "FAILED to clone $remoteUrl into $dir"; $failed++; continue }
+                if ($bundle) {
+                    # Put back the local branches exactly as they were, including the unpushed commits.
+                    $code = Invoke-GitQuiet @('-C', $dir, 'fetch', '--quiet', '--update-head-ok', $bundle, '+refs/heads/*:refs/heads/*')
+                    if ($code -ne 0) { Write-Output "FAILED to apply the saved commits to $dir"; $failed++ }
+                }
+            } else {
+                $code = Invoke-GitQuiet @('clone', '--quiet', $bundle, $dir)
+                if ($code -ne 0) { Write-Output "FAILED to restore $dir from its saved commits"; $failed++; continue }
+                Invoke-GitQuiet @('-C', $dir, 'remote', 'remove', 'origin') | Out-Null   # it pointed at the temp bundle
+            }
+            if ($r.branch -and $r.branch -ne 'HEAD') { Invoke-GitQuiet @('-C', $dir, 'checkout', '--quiet', $r.branch) | Out-Null }
+            Invoke-GitQuiet @('-C', $dir, 'reset', '--quiet', '--hard') | Out-Null
+            $cloned++
+            $clonedDirs += $dir
         }
+        if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
 
         $restoredIndex = @{}
         foreach ($f in @($catalog.files)) {
             $target = $null
             if ($f.logical -match '^g/(.+)$') { if ($Project) { continue }; $target = Join-Path $claudeHomeT ($Matches[1] -replace '/', '\') }
             elseif ($f.logical -match '^p/([^/]+)/f/(.+)$') { if (-not $projects.ContainsKey($Matches[1])) { continue }; $target = Join-Path $projects[$Matches[1]].Root ($Matches[2] -replace '/', '\') }
+            elseif ($f.logical -match '^p/[^/]+/b/') { continue }   # git bundles: used above, not files to write
             elseif ($f.logical -match '^p/([^/]+)/c/([^/]+)/(.+)$') {
                 if (-not $projects.ContainsKey($Matches[1])) { continue }
                 $tag = $(if ($Matches[2] -eq '_') { '' } else { $Matches[2] })
@@ -574,14 +804,15 @@ function Invoke-ReplicaRestore {
                 $target = Join-Path (Join-Path (Join-Path $claudeHomeT 'projects') $key) ($Matches[3] -replace '/', '\')
             } else { continue }
             $lp = Get-LongPath $target   # allows paths past Windows' 260-character limit
-            if ([IO.File]::Exists($lp) -and -not $Force) { $existing++; continue }
+            $inFreshClone = [bool](@($clonedDirs | Where-Object { Test-PathWithin $target $_ }).Count)
+            if ([IO.File]::Exists($lp) -and -not $Force -and -not $inFreshClone) { $existing++; continue }
             try {
                 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($lp))
-                [IO.File]::WriteAllBytes($lp, (Unprotect-Bytes ([IO.File]::ReadAllBytes((Join-Path $script:P.Blobs "$($f.id).crb"))) $master))
+                [IO.File]::WriteAllBytes($lp, (Read-EncryptedBlob $f.id ([int]$(if ($f.parts) { $f.parts } else { 1 })) $master))
             } catch { Write-Output "FAILED: $target ($($_.Exception.Message))"; $failed++; continue }
             $written++
             $fi = New-Object IO.FileInfo $lp
-            $restoredIndex[$f.logical] = @{ id = $f.id; sha = $f.sha; size = $fi.Length; mtime = $fi.LastWriteTimeUtc.Ticks }
+            $restoredIndex[$f.logical] = @{ id = $f.id; sha = $f.sha; size = $fi.Length; mtime = $fi.LastWriteTimeUtc.Ticks; parts = $(if ($f.parts) { [int]$f.parts } else { 1 }) }
         }
 
         if (-not $TargetRoot -and -not $Project) {

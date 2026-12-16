@@ -30,7 +30,11 @@ Write-Host "Vault repo: $full   local folder: $VaultPath"
 $stateDir = Join-Path $env:LOCALAPPDATA 'claude-replica'
 New-Item -ItemType Directory -Force $stateDir | Out-Null
 $toolRoot = Split-Path $PSScriptRoot -Parent
-[pscustomobject]@{ vaultPath = $VaultPath; toolPath = $toolRoot; vaultRepo = $full } | ConvertTo-Json | Set-Content (Join-Path $stateDir 'settings.json') -Encoding UTF8
+$settingsFile = Join-Path $stateDir 'settings.json'
+$settings = [ordered]@{}
+if (Test-Path $settingsFile) { (Get-Content $settingsFile -Raw | ConvertFrom-Json).PSObject.Properties | ForEach-Object { $settings[$_.Name] = $_.Value } }   # keep auto-enroll choices
+$settings.vaultPath = $VaultPath; $settings.toolPath = $toolRoot; $settings.vaultRepo = $full
+[pscustomobject]$settings | ConvertTo-Json | Set-Content $settingsFile -Encoding UTF8
 
 Step 'Vault repo'
 $newVault = $false
@@ -87,5 +91,5 @@ if ($cfg -and $cfg.keyCheck) {
 } else {
     Write-Host 'Create your recovery key - in this window, yourself (never through Claude):' -ForegroundColor Yellow
     Write-Host "   & `"$PSScriptRoot\Initialize-ClaudeReplicaKey.ps1`""
-    Write-Host 'Then, in a Claude Code session, say: "add this project to my Claude Replica backup".'
+    Write-Host 'Then, in a Claude Code session, say: "back up all my Claude projects with Claude Replica".'
 }

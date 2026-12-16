@@ -12,6 +12,13 @@ Write-Output "Key stored on this PC:    $(if (Test-Path $P.Key) { 'yes (locked t
 $m = Read-Manifest
 Write-Output "Enrolled projects ($(@($m.projects).Count)):"
 foreach ($proj in $m.projects) { Write-Output "   - $($proj.name)   $($proj.path)" }
+$st = Read-Settings
+Write-Output "Auto-enroll:              $(if ($st.autoEnroll) { 'on (new Claude project folders are added at the next backup)' } else { 'off' })"
+$notYet = @(Find-ClaudeProjectFolders | Where-Object { $_.Status -eq 'new' })
+if ($notYet.Count) {
+    Write-Output "Not backed up yet ($($notYet.Count)) - Claude was used here but the folder isn't enrolled:"
+    foreach ($n in $notYet) { Write-Output "   - $($n.Path)" }
+}
 $s = Read-State
 Write-Output "Last backup from this PC: $(if ($s.lastSyncUtc) { ([datetime]$s.lastSyncUtc).ToLocalTime() } else { 'never' })"
 $ls = Read-JsonFile $P.LastSync
@@ -24,5 +31,5 @@ if ($t) {
 $log = Get-ChildItem $P.Logs -Filter 'sync-*.log' -ErrorAction SilentlyContinue | Sort-Object LastWriteTime -Descending | Select-Object -First 1
 if ($log) {
     Write-Output "Latest run log:           $($log.FullName)"
-    Get-Content $log.FullName | Where-Object { $_ -match '^(Backup complete|No activity|WARNING|ERROR)' } | ForEach-Object { Write-Output "   $_" }
+    Get-Content $log.FullName | Where-Object { $_ -match '^(Backup complete|No activity|AUTO-ENROLLED|WARNING|ERROR)' } | ForEach-Object { Write-Output "   $_" }
 }
