@@ -10,9 +10,9 @@ Open a Claude Code session in your test project folder and say:
 
 > Set me up with Claude Replica: https://github.com/teameasi/claude-replica
 
-Claude reads the repo, does the setup, and tells you when it's your turn. You only sign in to GitHub, create your recovery key, and approve the enrollment preview. To keep your vault in a GitHub organization instead of your own account, add "put my vault in the `<org>` organization" (you need permission to create repos there).
+Claude reads the repo, does the setup, and tells you when it's your turn. You only sign in to GitHub, create your recovery key, and approve one preview of all your Claude projects. To keep your vault in a GitHub organization instead of your own account, add "put my vault in the `<org>` organization" (you need permission to create repos there).
 
-Later, in any new session, just say "add this project to my Claude Replica backup".
+Only enrolled projects are backed up. Approving that preview enrolls every folder you've used Claude Code in and turns on auto-enroll, so new project folders are added at the nightly backup without asking again.
 
 If you'd rather do it by hand, follow steps 1 to 4 below. Steps 5 and 6 apply either way.
 
@@ -26,13 +26,13 @@ Check that a private repo named `claude-replica-vault` now exists under your Git
 
 Run `Initialize-ClaudeReplicaKey.ps1` in your own PowerShell window, not through Claude. Read the warning, save the key, and confirm the last 6 characters.
 
-## 3. Enroll a project
+## 3. Enroll your projects
 
-Open a Claude Code session in your test project and say:
+Open a Claude Code session and say:
 
-> add this project to my Claude Replica backup
+> back up all my Claude projects with Claude Replica
 
-Claude should show a preview (file count, git repos, possible secrets) and wait for your yes before enrolling. Then it runs the first backup.
+Claude should show one preview covering every folder you've used Claude Code in (file counts, git repos, possible secrets, anything it skipped) and wait for your yes before enrolling. Then it runs the first backup. Check that every project you expect is listed; if one is missing, please report it.
 
 ## 4. Prove the restore works
 
